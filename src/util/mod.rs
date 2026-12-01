@@ -15,6 +15,7 @@ pub mod extab;
 pub mod file;
 pub mod lcf;
 pub mod map;
+pub mod mips_elf;
 pub mod mwo3;
 pub mod ncompress;
 pub mod nested;

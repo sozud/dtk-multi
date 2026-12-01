@@ -496,7 +496,6 @@ pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
 
     let mut out_symbols: Vec<OutSymbol> = Vec::with_capacity(obj.symbols.count() as usize);
     let mut symbol_map = vec![None; obj.symbols.count() as usize];
-    let mut section_symbol_offset = 0;
     let mut num_local = 0;
 
     // Add file symbol
@@ -535,14 +534,15 @@ pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
         {
             virtual_addresses.push(0);
         }
-        section_symbol_offset += 1;
     }
 
     // Add section symbols for relocatable objects
+    let mut section_symbol_indexes = Vec::with_capacity(obj.sections.len() as usize);
     if obj.kind == ObjKind::Relocatable {
         for (section_index, section) in obj.sections.iter() {
             let out_section_index = out_sections.get(section_index as usize).map(|s| s.index);
             let index = writer.reserve_symbol_index(out_section_index);
+            section_symbol_indexes.push(index.0);
             let sym = object::write::elf::Sym {
                 name: None,
                 section: out_section_index,
@@ -577,8 +577,11 @@ pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
             // We wrote section symbols above, so skip them here
             let section_index =
                 symbol.section.ok_or_else(|| anyhow!("section symbol without section index"))?;
-            symbol_map[symbol_index as usize] =
-                Some(section_symbol_offset as ObjSectionIndex + section_index);
+            symbol_map[symbol_index as usize] = Some(
+                *section_symbol_indexes
+                    .get(section_index as usize)
+                    .ok_or_else(|| anyhow!("no section symbol for section {section_index}"))?,
+            );
             continue;
         }
 
@@ -612,6 +615,8 @@ pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
             st_other: if symbol.flags.is_hidden() { elf::STV_HIDDEN } else { elf::STV_DEFAULT },
             st_shndx: if section_index.is_some() {
                 0
+            } else if symbol.flags.0.contains(ObjSymbolFlags::SmallCommon) {
+                elf::SHN_MIPS_SCOMMON
             } else if symbol.flags.is_common() {
                 elf::SHN_COMMON
             } else if symbol.address != 0 {
@@ -1016,7 +1021,9 @@ fn write_relocatable_section_data(
                 ObjRelocKind::MipsHi16 => {
                     ins = (ins & !0xFFFF) | (((a + 0x8000) >> 16) as u32 & 0xFFFF);
                 }
-                ObjRelocKind::MipsLo16 => ins = (ins & !0xFFFF) | (a as u32 & 0xFFFF),
+                ObjRelocKind::MipsLo16 | ObjRelocKind::MipsGpRel16 | ObjRelocKind::MipsLiteral => {
+                    ins = (ins & !0xFFFF) | (a as u32 & 0xFFFF)
+                }
                 ObjRelocKind::Mips26 => ins = (ins & !0x3FFFFFF) | ((a >> 2) as u32 & 0x3FFFFFF),
                 kind => bail!("Unsupported relocation kind {kind:?} in a MIPS object"),
             }
@@ -1030,7 +1037,11 @@ fn write_relocatable_section_data(
         w.write(&section.data[current_address..addr as usize]);
         let mut ins = u32::from_be_bytes(*array_ref!(section.data, addr as usize, 4));
         match reloc.kind {
-            ObjRelocKind::MipsHi16 | ObjRelocKind::MipsLo16 | ObjRelocKind::Mips26 => {
+            ObjRelocKind::MipsHi16
+            | ObjRelocKind::MipsLo16
+            | ObjRelocKind::Mips26
+            | ObjRelocKind::MipsGpRel16
+            | ObjRelocKind::MipsLiteral => {
                 bail!("MIPS relocation {:?} in a PowerPC object", reloc.kind)
             }
             ObjRelocKind::Absolute => {

@@ -141,6 +141,9 @@ where
             Some(reloc) => Some(match reloc.kind {
                 ObjRelocKind::MipsHi16 => format!("%hi({})", reloc_target(obj, reloc)),
                 ObjRelocKind::MipsLo16 => format!("%lo({})", reloc_target(obj, reloc)),
+                ObjRelocKind::MipsGpRel16 | ObjRelocKind::MipsLiteral => {
+                    format!("%gp_rel({})", reloc_target(obj, reloc))
+                }
                 ObjRelocKind::Mips26 => reloc_target(obj, reloc),
                 ObjRelocKind::Absolute => {
                     writeln!(w, ".word {}", reloc_target(obj, reloc))?;

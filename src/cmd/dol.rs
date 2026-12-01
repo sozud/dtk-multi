@@ -58,6 +58,7 @@ use crate::{
         },
         lcf::{asm_path_for_unit, generate_ldscript, obj_path_for_unit},
         map::apply_map_file,
+        mips_elf::{ELF_MAGIC, MipsElfOptions, MipsSectionConfig, process_mips_elf},
         mwo3::{MWO3_MAGIC, process_mwo3},
         path::{check_path_buf, native_path},
         rel::{process_rel, process_rel_header, update_rel_section_alignment},
@@ -323,6 +324,15 @@ pub struct ModuleConfig {
     pub skip_cfa_ranges: Vec<SkipCfaRangeConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mwo3_rodata_start: Option<u32>,
+    /// MIPS: ascii, shiftjis, eucjp or euccn
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub string_encoding: Option<String>,
+    /// MIPS: eegcc or mwccps2
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mips_compiler: Option<String>,
+    /// MIPS: overrides the section headers
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mips_sections: Option<Vec<MipsSectionConfig>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -950,6 +960,11 @@ fn load_dol_module(
         }
         if data.starts_with(&MWO3_MAGIC) {
             process_mwo3(data, config.name(), config.mwo3_rodata_start)?
+        } else if data.starts_with(&ELF_MAGIC) {
+            process_mips_elf(data, config.name(), MipsElfOptions {
+                compiler: config.mips_compiler.as_deref(),
+                sections: config.mips_sections.as_deref(),
+            })?
         } else {
             process_dol(data, config.name())?
         }
@@ -1050,7 +1065,7 @@ fn split_write_obj(
 ) -> Result<OutputModule> {
     if module.obj.architecture == ObjArchitecture::Mips {
         debug!("Performing MIPS analysis (spimdisasm)");
-        analyze_mips(&mut module.obj)?;
+        analyze_mips(&mut module.obj, module.config.string_encoding.as_deref())?;
     } else {
         debug!("Performing relocation analysis");
         let mut tracker = Tracker::new(&module.obj);

@@ -1,17 +1,20 @@
 use std::{cmp::min, collections::BTreeMap};
 
-use address_space::{AddressRange, Rom, RomVramRange, Size, UserSize, Vram};
+use address_space::{AddressRange, GpValue, Rom, RomVramRange, Size, UserSize, Vram};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use rabbitizer::{Instruction, InstructionFlags, IsaExtension};
 use spimdisasm::{
-    config::{Compiler, Endian, GlobalConfigBuilder},
+    analysis::StringGuesserFlags,
+    config::{Compiler, Endian, GlobalConfigBuilder, GpConfig},
     context::{ContextBuilder, GlobalSegmentBuilder, builder::AbsoluteSegmentBuilder},
     metadata::SymbolType,
     relocation::{RelocReferencedSym, RelocationInfo, RelocationType, UserRelocs},
     sections::before_proc::{
-        DataSectionSettings, ExecutableSectionSettings, NobitsSectionSettings,
+        DataSection, DataSectionSettings, ExecutableSection, ExecutableSectionSettings,
+        NobitsSection, NobitsSectionSettings,
     },
     segments::ParentSegmentInfo,
+    str_decoding::Encoding,
     symbols::{RomSymbolProcessed, Symbol},
 };
 
@@ -21,7 +24,11 @@ use crate::{
         ObjArchitecture, ObjInfo, ObjKind, ObjReloc, ObjRelocKind, ObjSection, ObjSectionKind,
         ObjSymbol, ObjSymbolKind, SectionIndex, SymbolIndex,
     },
-    util::config::create_auto_symbol_name,
+    util::{
+        config::{create_auto_symbol_name, is_generated_data_name},
+        mips_elf::is_opaque_section,
+        split::is_linker_generated_label,
+    },
 };
 
 struct FoundReloc {
@@ -30,11 +37,11 @@ struct FoundReloc {
     target: u32,
 }
 
-pub fn analyze_mips(obj: &mut ObjInfo) -> Result<()> {
+pub fn analyze_mips(obj: &mut ObjInfo, encoding: Option<&str>) -> Result<()> {
     ensure!(obj.architecture == ObjArchitecture::Mips, "not a MIPS object");
     ensure!(obj.kind == ObjKind::Executable, "MIPS analysis expects an executable");
 
-    let (functions, data_symbols, relocs) = run_spimdisasm(obj)?;
+    let (functions, data_symbols, relocs) = run_spimdisasm(obj, encoding)?;
     log::debug!(
         "spimdisasm: {} functions, {} data symbols, {} relocations",
         functions.len(),
@@ -44,6 +51,17 @@ pub fn analyze_mips(obj: &mut ObjInfo) -> Result<()> {
 
     for &(address, size) in &functions {
         let (section_index, section) = obj.sections.at_address(address)?;
+        // ELF sizes win
+        if obj
+            .symbols
+            .for_section_range(section_index, ..address)
+            .rev()
+            .find(|(_, s)| s.kind == ObjSymbolKind::Function && s.size_known)
+            .is_some_and(|(_, s)| address < (s.address + s.size) as u32)
+        {
+            log::debug!("spimdisasm function {address:#010X} is inside a known function");
+            continue;
+        }
         let size = trim_padding(section, address, size);
         obj.add_symbol(
             ObjSymbol {
@@ -119,15 +137,31 @@ pub fn analyze_mips(obj: &mut ObjInfo) -> Result<()> {
 
 type SpimResult = (Vec<(u32, u32)>, Vec<u32>, Vec<FoundReloc>);
 
-fn run_spimdisasm(obj: &ObjInfo) -> Result<SpimResult> {
-    let compiler = Some(Compiler::MWCCPS2);
+fn run_spimdisasm(obj: &ObjInfo, encoding: Option<&str>) -> Result<SpimResult> {
+    let compiler = Some(if obj.mips_gcc { Compiler::EEGCC } else { Compiler::MWCCPS2 });
     let isa = InstructionFlags::new_extension(IsaExtension::R5900EE);
-    let global_config = GlobalConfigBuilder::new(Endian::Little).build();
+    let global_config = GlobalConfigBuilder::new(Endian::Little)
+        .with_gp_config(obj.sda_base.map(|gp| GpConfig::new_sdata(GpValue::new(gp))))
+        .build();
     let text_settings = ExecutableSectionSettings::new(compiler, isa);
     let data_settings = DataSectionSettings::new(compiler);
+    // for pointers to unnamed literals
+    let rodata_settings = if obj.sda_base.is_some() {
+        let flags = StringGuesserFlags::Basic
+            | StringGuesserFlags::MultipleReferences
+            | StringGuesserFlags::UnreferencedStrings
+            | StringGuesserFlags::UnreferencedButSymbolized
+            | StringGuesserFlags::UnreferencedAfterZeroPadding;
+        DataSectionSettings::new(compiler)
+            .with_string_guesser_flags(flags)
+            .with_encoding(string_encoding(encoding)?)
+    } else {
+        DataSectionSettings::new(compiler)
+    };
     let bss_settings = NobitsSectionSettings::new(compiler);
 
-    let mut sections = obj.sections.iter().collect::<Vec<_>>();
+    let mut sections =
+        obj.sections.iter().filter(|(_, s)| !is_opaque_section(&s.name)).collect::<Vec<_>>();
     sections.sort_by_key(|(_, s)| s.address);
     let first = sections.first().ok_or_else(|| anyhow!("no sections"))?.1;
     let last_loaded = sections
@@ -213,23 +247,72 @@ fn run_spimdisasm(obj: &ObjInfo) -> Result<SpimResult> {
             }
         }
     };
+    // .data needs .rodata's guessed strings
+    enum Created {
+        Text(ExecutableSection),
+        Data(DataSection),
+        Bss(NobitsSection),
+    }
+    let mut created = Vec::with_capacity(sections.len());
     for (_, s) in &sections {
         let rom = Rom::new(s.file_offset as u32);
         let vram = Vram::new(s.address as u32);
-        match s.kind {
-            ObjSectionKind::Code => {
-                let section = context
+        let name = s.name.as_str();
+        created.push(match s.kind {
+            ObjSectionKind::Code => Created::Text(
+                context
                     .create_section_text(
                         &text_settings,
-                        s.name.as_str(),
+                        name,
                         s.data.clone(),
                         rom,
                         vram,
                         parent.clone(),
                     )
-                    .map_err(|e| anyhow!("text {}: {:?}", s.name, e))?
+                    .map_err(|e| anyhow!("text {}: {:?}", s.name, e))?,
+            ),
+            ObjSectionKind::Data => Created::Data(
+                context
+                    .create_section_data(
+                        &data_settings,
+                        name,
+                        s.data.clone(),
+                        rom,
+                        vram,
+                        parent.clone(),
+                    )
+                    .map_err(|e| anyhow!("data {}: {:?}", s.name, e))?,
+            ),
+            ObjSectionKind::ReadOnlyData => Created::Data(
+                context
+                    .create_section_rodata(
+                        &rodata_settings,
+                        name,
+                        s.data.clone(),
+                        rom,
+                        vram,
+                        parent.clone(),
+                    )
+                    .map_err(|e| anyhow!("rodata {}: {:?}", s.name, e))?,
+            ),
+            ObjSectionKind::Bss => {
+                let start = Vram::new(s.address as u32);
+                let range = AddressRange::new(start, start + Size::new(s.size as u32))
+                    .ok_or_else(|| anyhow!("bad bss range"))?;
+                Created::Bss(
+                    context
+                        .create_section_bss(&bss_settings, name, range, parent.clone())
+                        .map_err(|e| anyhow!("bss {}: {:?}", s.name, e))?,
+                )
+            }
+        });
+    }
+    for section in created {
+        match section {
+            Created::Text(section) => {
+                let section = section
                     .post_process(&mut context, &user_relocs)
-                    .map_err(|e| anyhow!("text {}: {:?}", s.name, e))?;
+                    .map_err(|e| anyhow!("text post-process: {:?}", e))?;
                 for sym in section.symbols() {
                     let r = sym.vram_range();
                     let start = r.start().inner();
@@ -237,45 +320,20 @@ fn run_spimdisasm(obj: &ObjInfo) -> Result<SpimResult> {
                     collect(start, sym.relocs(), &mut relocs);
                 }
             }
-            ObjSectionKind::Data | ObjSectionKind::ReadOnlyData => {
-                let created = if s.kind == ObjSectionKind::Data {
-                    context.create_section_data(
-                        &data_settings,
-                        s.name.as_str(),
-                        s.data.clone(),
-                        rom,
-                        vram,
-                        parent.clone(),
-                    )
-                } else {
-                    context.create_section_rodata(
-                        &data_settings,
-                        s.name.as_str(),
-                        s.data.clone(),
-                        rom,
-                        vram,
-                        parent.clone(),
-                    )
-                };
-                let section = created
-                    .map_err(|e| anyhow!("data {}: {:?}", s.name, e))?
+            Created::Data(section) => {
+                let section = section
                     .post_process(&mut context, &user_relocs)
-                    .map_err(|e| anyhow!("data {}: {:?}", s.name, e))?;
+                    .map_err(|e| anyhow!("data post-process: {:?}", e))?;
                 for sym in section.data_symbols() {
                     let start = sym.vram_range().start().inner();
                     data_symbols.push(start);
                     collect(start, sym.relocs(), &mut relocs);
                 }
             }
-            ObjSectionKind::Bss => {
-                let start = Vram::new(s.address as u32);
-                let range = AddressRange::new(start, start + Size::new(s.size as u32))
-                    .ok_or_else(|| anyhow!("bad bss range"))?;
-                let section = context
-                    .create_section_bss(&bss_settings, s.name.as_str(), range, parent.clone())
-                    .map_err(|e| anyhow!("bss {}: {:?}", s.name, e))?
+            Created::Bss(section) => {
+                let section = section
                     .post_process(&mut context)
-                    .map_err(|e| anyhow!("bss {}: {:?}", s.name, e))?;
+                    .map_err(|e| anyhow!("bss post-process: {:?}", e))?;
                 for sym in section.nobits_symbols() {
                     data_symbols.push(sym.vram_range().start().inner());
                 }
@@ -285,12 +343,26 @@ fn run_spimdisasm(obj: &ObjInfo) -> Result<SpimResult> {
     Ok((functions, data_symbols, relocs))
 }
 
+fn string_encoding(name: Option<&str>) -> Result<Encoding> {
+    Ok(match name.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("ascii") => Encoding::Ascii,
+        Some("shiftjis" | "shift-jis" | "sjis") => Encoding::ShiftJis,
+        Some("eucjp" | "euc-jp") => Encoding::EucJp,
+        Some("euccn" | "euc-cn") => Encoding::EucCn,
+        Some(other) => bail!("unknown string_encoding {other:?}"),
+    })
+}
+
 fn convert_reloc(address: u32, r: &RelocationInfo) -> Option<FoundReloc> {
     let kind = match r.reloc_type() {
         RelocationType::R_MIPS_HI16 => ObjRelocKind::MipsHi16,
         RelocationType::R_MIPS_LO16 => ObjRelocKind::MipsLo16,
         RelocationType::R_MIPS_26 => ObjRelocKind::Mips26,
         RelocationType::R_MIPS_32 => ObjRelocKind::Absolute,
+        // MipsLiteral: see apply_reloc
+        RelocationType::R_MIPS_GPREL16 | RelocationType::R_MIPS_LITERAL => {
+            ObjRelocKind::MipsGpRel16
+        }
         _ => return None,
     };
     let target = match r.referenced_sym() {
@@ -320,7 +392,10 @@ fn infer_data_sizes(obj: &mut ObjInfo) -> Result<()> {
             }
             let size_end = data_end(section, addr, next);
             for (idx, symbol) in obj.symbols.at_section_address(section_index, addr) {
-                if symbol.size == 0 && symbol.kind != ObjSymbolKind::Section {
+                if symbol.size == 0
+                    && symbol.kind != ObjSymbolKind::Section
+                    && !is_linker_generated_label(&symbol.name)
+                {
                     updates.push((idx, (size_end - addr) as u64));
                 }
             }
@@ -368,7 +443,8 @@ fn apply_reloc(obj: &mut ObjInfo, found: FoundReloc) -> Result<()> {
         );
         return Ok(());
     }
-    const MAX_BSS_FIELD_OFFSET: u32 = 0x10000;
+    // False pointers break the link; missed ones don't
+    let max_bss_field_offset: u32 = if obj.sda_base.is_some() { 0x100 } else { 0x10000 };
     if found.kind == ObjRelocKind::Absolute
         && let Ok((target_section, section)) = obj.sections.at_address(found.target)
         && section.kind == ObjSectionKind::Bss
@@ -377,7 +453,7 @@ fn apply_reloc(obj: &mut ObjInfo, found: FoundReloc) -> Result<()> {
             .for_section_range(target_section, ..=found.target)
             .rev()
             .find(|(_, s)| s.kind != ObjSymbolKind::Section)
-            .is_some_and(|(_, s)| found.target - s.address as u32 <= MAX_BSS_FIELD_OFFSET)
+            .is_some_and(|(_, s)| found.target - s.address as u32 <= max_bss_field_offset)
     {
         log::debug!(
             "Ignoring data word {:#010X} -> {:#010X}: too far into a .bss object",
@@ -386,10 +462,47 @@ fn apply_reloc(obj: &mut ObjInfo, found: FoundReloc) -> Result<()> {
         );
         return Ok(());
     }
+    // e.g. mask 0x00FFFFFF
+    const MAX_BSS_CODE_OFFSET: u32 = 0x10000;
+    if obj.sda_base.is_some()
+        && matches!(found.kind, ObjRelocKind::MipsHi16 | ObjRelocKind::MipsLo16)
+        && let Ok((target_section, section)) = obj.sections.at_address(found.target)
+        && section.kind == ObjSectionKind::Bss
+        && !obj
+            .symbols
+            .for_section_range(target_section, ..=found.target)
+            .rev()
+            .find(|(_, s)| s.kind != ObjSymbolKind::Section)
+            .is_some_and(|(_, s)| found.target - s.address as u32 <= MAX_BSS_CODE_OFFSET)
+    {
+        log::debug!(
+            "Ignoring %hi/%lo {:#010X} -> {:#010X}: too far into a .bss object",
+            found.address,
+            found.target
+        );
+        return Ok(());
+    }
     let (target_symbol, addend) = match obj.sections.at_address(found.target) {
         Ok((target_section, _)) => {
             let target = SectionAddress::new(target_section, found.target);
-            if let Some((idx, symbol)) = obj.symbols.for_relocation(target, found.kind)? {
+            // %hi/%lo into small data is asm (_fbss)
+            let small_data = matches!(
+                obj.sections[target_section].name.as_str(),
+                ".sdata" | ".sbss" | ".lit4" | ".lit8"
+            );
+            let linker_label = (obj.sda_base.is_some()
+                && small_data
+                && matches!(found.kind, ObjRelocKind::MipsHi16 | ObjRelocKind::MipsLo16))
+            .then(|| {
+                obj.symbols
+                    .at_section_address(target_section, found.target)
+                    .find(|(_, s)| is_linker_generated_label(&s.name))
+                    .map(|(idx, _)| idx)
+            })
+            .flatten();
+            if let Some(idx) = linker_label {
+                (idx, 0)
+            } else if let Some((idx, symbol)) = obj.symbols.for_relocation(target, found.kind)? {
                 (idx, found.target as i64 - symbol.address as i64)
             } else if let Some((idx, _)) = obj
                 .symbols
@@ -398,18 +511,36 @@ fn apply_reloc(obj: &mut ObjInfo, found: FoundReloc) -> Result<()> {
             {
                 (idx, 0)
             } else {
+                let is_code = obj.sections[target_section].kind == ObjSectionKind::Code;
                 let idx = obj.symbols.add_direct(ObjSymbol {
                     name: create_auto_symbol_name("lbl", obj.module_id, found.target),
                     address: found.target as u64,
                     section: Some(target_section),
+                    // else padding overlaps
+                    kind: if is_code { ObjSymbolKind::Unknown } else { ObjSymbolKind::Object },
                     ..Default::default()
                 })?;
                 (idx, 0)
             }
         }
+        // unnamed: a constant
+        Err(_) if obj.sda_base.is_some() => match obj
+            .symbols
+            .iter_abs()
+            .find(|(_, s)| s.address as u32 == found.target && !is_generated_data_name(&s.name))
+        {
+            Some((idx, _)) => (idx, 0),
+            None => return Ok(()),
+        },
         Err(_) => (abs_symbol(obj, found.target, found.kind)?, 0),
     };
-    let reloc = ObjReloc { kind: found.kind, target_symbol, addend, module: None };
+    let kind = match obj.sections.at_address(found.target) {
+        Ok((_, s)) if found.kind == ObjRelocKind::MipsGpRel16 && s.name.starts_with(".lit") => {
+            ObjRelocKind::MipsLiteral
+        }
+        _ => found.kind,
+    };
+    let reloc = ObjReloc { kind, target_symbol, addend, module: None };
     let section = &mut obj.sections[source_section];
     if let Err(e) = section.relocations.insert(found.address, reloc) {
         bail!("Conflicting relocations at {:#010X}: {:?}", found.address, e.value);

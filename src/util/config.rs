@@ -20,10 +20,7 @@ use crate::{
         ObjArchitecture, ObjDataKind, ObjInfo, ObjKind, ObjSectionKind, ObjSplit, ObjSymbol,
         ObjSymbolFlagSet, ObjSymbolFlags, ObjSymbolKind, ObjUnit, SectionIndex,
     },
-    util::{
-        file::{FileReadInfo, buf_writer},
-        split::default_section_align,
-    },
+    util::file::{FileReadInfo, buf_writer},
     vfs::open_file,
 };
 
@@ -70,7 +67,7 @@ pub fn apply_symbols_file(
 pub fn parse_symbol_line(line: &str, obj: &mut ObjInfo) -> Result<Option<ObjSymbol>> {
     static SYMBOL_LINE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(
-            "^\\s*(?P<name>[^\\s=]+)\\s*=\\s*(?:(?P<section>[A-Za-z0-9.]+):)?(?P<addr>[0-9A-Fa-fXx]+);(?:\\s*//\\s*(?P<attrs>.*))?$",
+            "^\\s*(?P<name>[^\\s=]+)\\s*=\\s*(?:(?P<section>[A-Za-z0-9._]+):)?(?P<addr>[0-9A-Fa-fXx]+);(?:\\s*//\\s*(?P<attrs>.*))?$",
         )
         .unwrap()
     });
@@ -222,6 +219,17 @@ pub fn is_auto_symbol(symbol: &ObjSymbol) -> bool {
 }
 
 pub fn is_auto_label(symbol: &ObjSymbol) -> bool { symbol.name.starts_with("lbl_") }
+
+/// lbl_, splat's D_xxxxxxxx etc.
+pub fn is_generated_data_name(name: &str) -> bool {
+    if name.starts_with("lbl_") {
+        return true;
+    }
+    ["D_", "FLT_", "DBL_", "jtbl_", "STR_"].iter().any(|prefix| {
+        name.strip_prefix(prefix)
+            .is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
 
 pub fn is_auto_jump_table(symbol: &ObjSymbol) -> bool { symbol.name.starts_with("jumptable_") }
 
@@ -514,10 +522,9 @@ where W: Write + ?Sized {
                 addr + vaddr_offset,
                 end + vaddr_offset
             )?;
+            // omitted = symbol-derived on reload
             if let Some(align) = split.align {
-                if align != default_section_align(section) as u32 {
-                    write!(w, " align:{align}")?;
-                }
+                write!(w, " align:{align}")?;
             }
             if split.common {
                 write!(w, " common")?;
