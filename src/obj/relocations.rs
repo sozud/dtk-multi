@@ -9,7 +9,7 @@ use anyhow::Result;
 use object::elf;
 use serde::{Deserialize, Serialize};
 
-use crate::obj::SymbolIndex;
+use crate::obj::{ObjArchitecture, SymbolIndex};
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub enum ObjRelocKind {
@@ -20,6 +20,9 @@ pub enum ObjRelocKind {
     PpcRel24,
     PpcRel14,
     PpcEmbSda21,
+    MipsHi16,
+    MipsLo16,
+    Mips26,
 }
 
 impl ObjRelocKind {
@@ -34,6 +37,8 @@ impl ObjRelocKind {
             ObjRelocKind::PpcRel24 => 0x3FFFFFC,
             ObjRelocKind::PpcRel14 => 0xFFFC,
             ObjRelocKind::PpcEmbSda21 => 0x1FFFFF,
+            ObjRelocKind::MipsHi16 | ObjRelocKind::MipsLo16 => 0xFFFF,
+            ObjRelocKind::Mips26 => 0x3FFFFFF,
         }
     }
 }
@@ -49,6 +54,9 @@ impl Serialize for ObjRelocKind {
             ObjRelocKind::PpcRel24 => "rel24",
             ObjRelocKind::PpcRel14 => "rel14",
             ObjRelocKind::PpcEmbSda21 => "sda21",
+            ObjRelocKind::MipsHi16 => "mips_hi16",
+            ObjRelocKind::MipsLo16 => "mips_lo16",
+            ObjRelocKind::Mips26 => "mips26",
         })
     }
 }
@@ -64,8 +72,20 @@ impl<'de> Deserialize<'de> for ObjRelocKind {
             "PpcRel24" | "rel24" => Ok(ObjRelocKind::PpcRel24),
             "PpcRel14" | "rel14" => Ok(ObjRelocKind::PpcRel14),
             "PpcEmbSda21" | "sda21" => Ok(ObjRelocKind::PpcEmbSda21),
+            "MipsHi16" | "mips_hi16" => Ok(ObjRelocKind::MipsHi16),
+            "MipsLo16" | "mips_lo16" => Ok(ObjRelocKind::MipsLo16),
+            "Mips26" | "mips26" => Ok(ObjRelocKind::Mips26),
             s => Err(serde::de::Error::unknown_variant(s, &[
-                "abs", "hi", "ha", "l", "rel24", "rel14", "sda21",
+                "abs",
+                "hi",
+                "ha",
+                "l",
+                "rel24",
+                "rel14",
+                "sda21",
+                "mips_hi16",
+                "mips_lo16",
+                "mips26",
             ])),
         }
     }
@@ -83,9 +103,13 @@ pub struct ObjReloc {
 
 impl ObjReloc {
     /// Calculates the ELF r_offset and r_type for a relocation.
-    pub fn to_elf(&self, addr: u32) -> (u64, u32) {
+    pub fn to_elf(&self, addr: u32, arch: ObjArchitecture) -> (u64, u32) {
         let mut r_offset = addr as u64;
         let r_type = match self.kind {
+            ObjRelocKind::Absolute if arch == ObjArchitecture::Mips => elf::R_MIPS_32,
+            ObjRelocKind::MipsHi16 => elf::R_MIPS_HI16,
+            ObjRelocKind::MipsLo16 => elf::R_MIPS_LO16,
+            ObjRelocKind::Mips26 => elf::R_MIPS_26,
             ObjRelocKind::Absolute => {
                 if r_offset & 3 == 0 {
                     elf::R_PPC_ADDR32

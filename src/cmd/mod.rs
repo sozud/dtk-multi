@@ -9,6 +9,7 @@ pub mod elf2dol;
 pub mod extab;
 pub mod map;
 pub mod metroidbuildinfo;
+pub mod mwo3;
 pub mod nlzss;
 pub mod rarc;
 pub mod rel;

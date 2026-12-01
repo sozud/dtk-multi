@@ -38,6 +38,8 @@ use crate::{
 
 pub const SHT_MWCATS: u32 = SHT_LOUSER + 0x4A2A82C2;
 
+pub const MIPS_R5900_EABI64_FLAGS: u32 = 0x20924001;
+
 enum BoundaryState {
     /// Looking for a file symbol, any section symbols are queued
     LookForFile(Vec<(u64, String)>),
@@ -387,7 +389,10 @@ fn load_comment(obj_file: &File) -> Result<Option<(MWComment, Vec<CommentSym>)>>
 
 pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
     let mut out_data = Vec::new();
-    let mut writer = Writer::new(Endianness::Big, false, &mut out_data);
+    let mips = obj.architecture == ObjArchitecture::Mips;
+    let is_rela = !mips;
+    let endianness = if mips { Endianness::Little } else { Endianness::Big };
+    let mut writer = Writer::new(endianness, false, &mut out_data);
 
     struct OutSection {
         index: SectionIndex,
@@ -427,7 +432,7 @@ pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
         if section.relocations.is_empty() {
             continue;
         }
-        *rela_name = format!(".rela{}", section.name);
+        *rela_name = format!("{}{}", if is_rela { ".rela" } else { ".rel" }, section.name);
         out_section.rela_name = Some(writer.add_section_name(rela_name.as_bytes()));
         out_section.rela_index = Some(writer.reserve_section_index());
     }
@@ -661,7 +666,7 @@ pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
         if section.relocations.is_empty() {
             continue;
         }
-        out_section.rela_offset = writer.reserve_relocations(section.relocations.len(), true);
+        out_section.rela_offset = writer.reserve_relocations(section.relocations.len(), is_rela);
     }
 
     writer.reserve_symtab();
@@ -689,9 +694,9 @@ pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
             ObjKind::Executable => elf::ET_EXEC,
             ObjKind::Relocatable => elf::ET_REL,
         },
-        e_machine: elf::EM_PPC,
+        e_machine: if mips { elf::EM_MIPS } else { elf::EM_PPC },
         e_entry: obj.entry.unwrap_or(0),
-        e_flags: elf::EF_PPC_EMB,
+        e_flags: if mips { MIPS_R5900_EABI64_FLAGS } else { elf::EF_PPC_EMB },
     })?;
 
     if obj.kind == ObjKind::Executable {
@@ -724,7 +729,7 @@ pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
         writer.write_align(32);
         ensure!(writer.len() == out_section.offset);
         if obj.kind == ObjKind::Relocatable {
-            write_relocatable_section_data(&mut writer, section)?;
+            write_relocatable_section_data(&mut writer, section, obj.architecture)?;
         } else {
             writer.write(&section.data);
         }
@@ -736,11 +741,20 @@ pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
         }
         writer.write_align_relocation();
         ensure!(writer.len() == out_section.rela_offset);
-        for (addr, reloc) in section.relocations.iter() {
-            let (r_offset, r_type) = reloc.to_elf(addr);
+        let mut relocs: Vec<(u32, &ObjReloc)> = section.relocations.iter().collect();
+        if mips {
+            pair_mips_hi16(&mut relocs);
+        }
+        for (addr, reloc) in relocs {
+            let (r_offset, r_type) = reloc.to_elf(addr, obj.architecture);
             let r_sym = symbol_map[reloc.target_symbol as usize]
                 .ok_or_else(|| anyhow!("Relocation against stripped symbol"))?;
-            writer.write_relocation(true, &Rel { r_offset, r_sym, r_type, r_addend: reloc.addend });
+            writer.write_relocation(is_rela, &Rel {
+                r_offset,
+                r_sym,
+                r_type,
+                r_addend: reloc.addend,
+            });
         }
     }
 
@@ -805,7 +819,7 @@ pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
             symtab,
             out_section.rela_offset,
             section.relocations.len(),
-            true,
+            is_rela,
         );
     }
 
@@ -985,13 +999,40 @@ fn to_obj_reloc(
 }
 
 /// Writes section data while zeroing out relocations.
-fn write_relocatable_section_data(w: &mut Writer, section: &ObjSection) -> Result<()> {
+fn write_relocatable_section_data(
+    w: &mut Writer,
+    section: &ObjSection,
+    arch: ObjArchitecture,
+) -> Result<()> {
     ensure!(section.address == 0);
     let mut current_address = 0;
+    if arch == ObjArchitecture::Mips {
+        for (addr, reloc) in section.relocations.iter() {
+            w.write(&section.data[current_address..addr as usize]);
+            let mut ins = u32::from_le_bytes(*array_ref!(section.data, addr as usize, 4));
+            let a = reloc.addend;
+            match reloc.kind {
+                ObjRelocKind::Absolute => ins = a as u32,
+                ObjRelocKind::MipsHi16 => {
+                    ins = (ins & !0xFFFF) | (((a + 0x8000) >> 16) as u32 & 0xFFFF);
+                }
+                ObjRelocKind::MipsLo16 => ins = (ins & !0xFFFF) | (a as u32 & 0xFFFF),
+                ObjRelocKind::Mips26 => ins = (ins & !0x3FFFFFF) | ((a >> 2) as u32 & 0x3FFFFFF),
+                kind => bail!("Unsupported relocation kind {kind:?} in a MIPS object"),
+            }
+            w.write(&ins.to_le_bytes());
+            current_address = addr as usize + 4;
+        }
+        w.write(&section.data[current_address..]);
+        return Ok(());
+    }
     for (addr, reloc) in section.relocations.iter() {
         w.write(&section.data[current_address..addr as usize]);
         let mut ins = u32::from_be_bytes(*array_ref!(section.data, addr as usize, 4));
         match reloc.kind {
+            ObjRelocKind::MipsHi16 | ObjRelocKind::MipsLo16 | ObjRelocKind::Mips26 => {
+                bail!("MIPS relocation {:?} in a PowerPC object", reloc.kind)
+            }
             ObjRelocKind::Absolute => {
                 ins = 0;
             }
@@ -1021,4 +1062,109 @@ pub fn is_elf_file(path: &Utf8NativePathBuf) -> Result<bool> {
     let mut magic = [0; 4];
     file.read_exact(&mut magic)?;
     Ok(magic == elf::ELFMAG)
+}
+
+fn pair_mips_hi16(relocs: &mut Vec<(u32, &ObjReloc)>) {
+    let (his, mut out): (Vec<_>, Vec<_>) =
+        relocs.drain(..).partition(|(_, r)| r.kind == ObjRelocKind::MipsHi16);
+    for (addr, hi) in his {
+        let is_lo =
+            |r: &ObjReloc| r.kind == ObjRelocKind::MipsLo16 && r.target_symbol == hi.target_symbol;
+        let pos = out
+            .iter()
+            .position(|(a, r)| *a > addr && is_lo(r) && r.addend == hi.addend)
+            .or_else(|| out.iter().position(|(a, r)| *a > addr && is_lo(r)))
+            .or_else(|| out.iter().rposition(|(_, r)| is_lo(r) && r.addend == hi.addend))
+            .or_else(|| out.iter().rposition(|(_, r)| is_lo(r)))
+            .unwrap_or_else(|| out.iter().position(|(a, _)| *a > addr).unwrap_or(out.len()));
+        out.insert(pos, (addr, hi));
+    }
+    *relocs = out;
+}
+
+#[cfg(test)]
+mod mips_tests {
+    use object::{Object, ObjectSection, RelocationFlags};
+
+    use super::*;
+
+    #[test]
+    fn write_mips_relocatable() {
+        let text: Vec<u8> = [0x3C020000u32, 0x24420000, 0x0C000000, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let section = |name: &str, kind, data: Vec<u8>| ObjSection {
+            name: name.to_string(),
+            kind,
+            address: 0,
+            size: data.len() as u64,
+            data,
+            align: 16,
+            elf_index: 0,
+            relocations: Default::default(),
+            virtual_address: None,
+            file_offset: 0,
+            section_known: true,
+            splits: Default::default(),
+        };
+        let mut obj =
+            ObjInfo::new(ObjKind::Relocatable, ObjArchitecture::Mips, "test".into(), vec![], vec![
+                section(".text", ObjSectionKind::Code, text),
+                section(".data", ObjSectionKind::Data, vec![0; 4]),
+            ]);
+        let ext = |name: &str| ObjSymbol {
+            name: name.to_string(),
+            flags: ObjSymbolFlagSet(ObjSymbolFlags::Global.into()),
+            ..Default::default()
+        };
+        let data_sym = obj.symbols.add_direct(ext("some_data")).unwrap();
+        let func_sym = obj.symbols.add_direct(ext("some_func")).unwrap();
+        let rel =
+            |kind, target_symbol, addend| ObjReloc { kind, target_symbol, addend, module: None };
+        let text_rel = &mut obj.sections.get_mut(0).unwrap().relocations;
+        text_rel.insert(0, rel(ObjRelocKind::MipsHi16, data_sym, 0x18000)).unwrap();
+        text_rel.insert(4, rel(ObjRelocKind::MipsLo16, data_sym, 0x18000)).unwrap();
+        text_rel.insert(8, rel(ObjRelocKind::Mips26, func_sym, 0)).unwrap();
+        let data_rel = &mut obj.sections.get_mut(1).unwrap().relocations;
+        data_rel.insert(0, rel(ObjRelocKind::Absolute, func_sym, 8)).unwrap();
+
+        let bytes = write_elf(&obj, false).unwrap();
+        let file = object::read::elf::ElfFile32::<object::LittleEndian>::parse(&*bytes).unwrap();
+        assert_eq!(file.elf_header().e_machine.get(object::LittleEndian), elf::EM_MIPS);
+        assert_eq!(file.elf_header().e_flags.get(object::LittleEndian), MIPS_R5900_EABI64_FLAGS);
+        assert!(file.section_by_name(".rel.text").is_some());
+        assert!(file.section_by_name(".rela.text").is_none());
+
+        let text = file.section_by_name(".text").unwrap();
+        let words: Vec<u32> = text
+            .data()
+            .unwrap()
+            .chunks(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(words, [0x3C020002, 0x24428000, 0x0C000000, 0]);
+        let types: Vec<u32> = text
+            .relocations()
+            .map(|(_, r)| match r.flags() {
+                RelocationFlags::Elf { r_type } => r_type,
+                f => panic!("{f:?}"),
+            })
+            .collect();
+        assert_eq!(types, [elf::R_MIPS_HI16, elf::R_MIPS_LO16, elf::R_MIPS_26]);
+
+        let data = file.section_by_name(".data").unwrap();
+        assert_eq!(data.data().unwrap(), 8u32.to_le_bytes());
+    }
+
+    #[test]
+    fn pair_interleaved_mips_hi16() {
+        let rel = |kind, target_symbol| ObjReloc { kind, target_symbol, addend: 0, module: None };
+        let (hi_a, hi_b) = (rel(ObjRelocKind::MipsHi16, 0), rel(ObjRelocKind::MipsHi16, 1));
+        let (lo_a, lo_b) = (rel(ObjRelocKind::MipsLo16, 0), rel(ObjRelocKind::MipsLo16, 1));
+        let mut relocs = vec![(0, &hi_a), (4, &hi_b), (8, &lo_a), (12, &lo_b)];
+        pair_mips_hi16(&mut relocs);
+        let offsets: Vec<u32> = relocs.iter().map(|(a, _)| *a).collect();
+        assert_eq!(offsets, [0, 8, 4, 12]);
+    }
 }

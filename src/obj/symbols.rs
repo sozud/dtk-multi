@@ -605,7 +605,11 @@ impl ObjSymbol {
             // Linker generated labels will only be referenced by @ha/@h/@l relocations
             return matches!(
                 reloc_kind,
-                ObjRelocKind::PpcAddr16Ha | ObjRelocKind::PpcAddr16Hi | ObjRelocKind::PpcAddr16Lo
+                ObjRelocKind::PpcAddr16Ha
+                    | ObjRelocKind::PpcAddr16Hi
+                    | ObjRelocKind::PpcAddr16Lo
+                    | ObjRelocKind::MipsHi16
+                    | ObjRelocKind::MipsLo16
             );
         }
 
@@ -622,6 +626,8 @@ impl ObjSymbol {
                     ObjRelocKind::PpcAddr16Ha
                         | ObjRelocKind::PpcAddr16Hi
                         | ObjRelocKind::PpcAddr16Lo
+                        | ObjRelocKind::MipsHi16
+                        | ObjRelocKind::MipsLo16
                 )
             }
         }
@@ -647,17 +653,22 @@ pub fn best_match_for_reloc(
                 }
                 match reloc_kind {
                     ObjRelocKind::PpcAddr16Hi
+                    | ObjRelocKind::MipsHi16
+                    | ObjRelocKind::MipsLo16
                     | ObjRelocKind::PpcAddr16Ha
                     | ObjRelocKind::PpcAddr16Lo => 1,
                     ObjRelocKind::Absolute
                     | ObjRelocKind::PpcRel24
                     | ObjRelocKind::PpcRel14
-                    | ObjRelocKind::PpcEmbSda21 => 2,
+                    | ObjRelocKind::PpcEmbSda21
+                    | ObjRelocKind::Mips26 => 2,
                 }
             }
             // Label
             ObjSymbolKind::Unknown => match reloc_kind {
                 ObjRelocKind::PpcAddr16Hi
+                | ObjRelocKind::MipsHi16
+                | ObjRelocKind::MipsLo16
                 | ObjRelocKind::PpcAddr16Ha
                 | ObjRelocKind::PpcAddr16Lo
                     if !symbol.name.starts_with("..") =>

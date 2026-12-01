@@ -1,12 +1,12 @@
 [package]
-name = "decomp-toolkit"
-description = "Yet another GameCube/Wii decompilation toolkit."
-authors = ["Luke Street <luke@street.dev>"]
+name = "dtk-multi"
+description = "Multi-architecture decompilation toolkit (GameCube/Wii and PS2), based on decomp-toolkit."
+authors = ["Luke Street <luke@street.dev>", "sozud"]
 license = "MIT OR Apache-2.0"
 version = "1.9.1"
 edition = "2024"
 publish = false
-repository = "https://github.com/encounter/decomp-toolkit"
+repository = "https://github.com/sozud/dtk-multi"
 readme = "README.md"
 categories = ["command-line-utilities"]
 rust-version = "1.85"
@@ -25,6 +25,9 @@ strip = "debuginfo"
 codegen-units = 1
 
 [dependencies]
+spimdisasm = { git = "https://github.com/sozud/spimdisasm", rev = "395c167963308d98b59785236f1bf175d2e79db8", features = ["std"] }
+rabbitizer = { version = "=2.0.0-alpha.9", features = ["MIPS_IV", "all_extensions"] }
+address_space = "0.2"
 encoding_rs = "0.8"
 aes = "0.8"
 anyhow = { version = "1.0", features = ["backtrace"] }

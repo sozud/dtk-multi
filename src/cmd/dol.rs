@@ -22,6 +22,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::{
     analysis::{
         cfa::{AnalyzerState, SectionAddress},
+        mips::analyze_mips,
         objects::{detect_objects, detect_strings},
         pass::{
             AnalysisPass, FindRelCtorsDtors, FindRelRodataData, FindSaveRestSleds,
@@ -32,13 +33,14 @@ use crate::{
     },
     cmd::shasum::file_sha1_string,
     obj::{
-        ObjInfo, ObjKind, ObjReloc, ObjRelocKind, ObjSectionKind, ObjSymbol, ObjSymbolFlagSet,
-        ObjSymbolFlags, ObjSymbolKind, ObjSymbolScope, SectionIndex, SymbolIndex,
+        ObjArchitecture, ObjInfo, ObjKind, ObjReloc, ObjRelocKind, ObjSectionKind, ObjSymbol,
+        ObjSymbolFlagSet, ObjSymbolFlags, ObjSymbolKind, ObjSymbolScope, SectionIndex, SymbolIndex,
         best_match_for_reloc,
     },
     util::{
         IntoCow, ToCow,
         asm::write_asm,
+        asm_mips::write_asm_mips,
         bin2c::{HeaderKind, bin2c},
         comment::MWComment,
         config::{
@@ -56,6 +58,7 @@ use crate::{
         },
         lcf::{asm_path_for_unit, generate_ldscript, obj_path_for_unit},
         map::apply_map_file,
+        mwo3::{MWO3_MAGIC, process_mwo3},
         path::{check_path_buf, native_path},
         rel::{process_rel, process_rel_header, update_rel_section_alignment},
         rso::{DOL_SECTION_ABS, DOL_SECTION_ETI, DOL_SECTION_NAMES, RsoModule, process_rso},
@@ -318,6 +321,8 @@ pub struct ModuleConfig {
     pub clean_extab: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skip_cfa_ranges: Vec<SkipCfaRangeConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mwo3_rodata_start: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -943,7 +948,11 @@ fn load_dol_module(
         if let Some(hash_str) = &config.hash {
             verify_hash(data, hash_str)?;
         }
-        process_dol(data, config.name())?
+        if data.starts_with(&MWO3_MAGIC) {
+            process_mwo3(data, config.name(), config.mwo3_rodata_start)?
+        } else {
+            process_dol(data, config.name())?
+        }
     };
     if config.clean_extab.unwrap_or(false) {
         log::debug!("Cleaning extab for {}", config.name());
@@ -986,6 +995,11 @@ fn load_analyze_dol(config: &ProjectConfig, object_base: &ObjectBase) -> Result<
 
     // Apply block relocations from config
     apply_block_relocations(&mut obj, &config.base.block_relocations)?;
+
+    if obj.architecture == ObjArchitecture::Mips {
+        apply_add_relocations(&mut obj, &config.base.add_relocations)?;
+        return Ok(AnalyzeResult { obj, dep, symbols_cache, splits_cache });
+    }
 
     if !config.symbols_known {
         // TODO move before symbols?
@@ -1034,12 +1048,17 @@ fn split_write_obj(
     out_dir: &Utf8NativePath,
     no_update: bool,
 ) -> Result<OutputModule> {
-    debug!("Performing relocation analysis");
-    let mut tracker = Tracker::new(&module.obj);
-    tracker.process(&module.obj)?;
+    if module.obj.architecture == ObjArchitecture::Mips {
+        debug!("Performing MIPS analysis (spimdisasm)");
+        analyze_mips(&mut module.obj)?;
+    } else {
+        debug!("Performing relocation analysis");
+        let mut tracker = Tracker::new(&module.obj);
+        tracker.process(&module.obj)?;
 
-    debug!("Applying relocations");
-    tracker.apply(&mut module.obj, false)?;
+        debug!("Applying relocations");
+        tracker.apply(&mut module.obj, false)?;
+    }
 
     if !config.symbols_known && config.detect_objects {
         debug!("Detecting object boundaries");
@@ -1226,7 +1245,12 @@ fn split_write_obj(
             let out_path = asm_dir.join(asm_path_for_unit(&unit.name));
 
             let mut w = buf_writer(&out_path)?;
-            write_asm(&mut w, split_obj).with_context(|| format!("Failed to write {out_path}"))?;
+            if split_obj.architecture == ObjArchitecture::Mips {
+                write_asm_mips(&mut w, split_obj)
+            } else {
+                write_asm(&mut w, split_obj)
+            }
+            .with_context(|| format!("Failed to write {out_path}"))?;
             w.flush()?;
         }
     }

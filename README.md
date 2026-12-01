@@ -1,7 +1,15 @@
-# decomp-toolkit [![Build Status]][actions]
+# dtk-multi [![Build Status]][actions]
 
-[Build Status]: https://github.com/encounter/decomp-toolkit/actions/workflows/build.yml/badge.svg
-[actions]: https://github.com/encounter/decomp-toolkit/actions
+[Build Status]: https://github.com/sozud/dtk-multi/actions/workflows/build.yml/badge.svg
+[actions]: https://github.com/sozud/dtk-multi/actions
+
+A multi-architecture fork of [decomp-toolkit](https://github.com/encounter/decomp-toolkit) by Luke Street.
+It keeps decomp-toolkit's GameCube/Wii (PowerPC) support unchanged and adds PS2 (MIPS R5900) support;
+see [PS2 (MIPS) support](#ps2-mips-support). The binary is still called `dtk`, so it works as a drop-in
+replacement in dtk-template projects. Releases are tagged `vX.Y.Z-multi.N` on top of decomp-toolkit `vX.Y.Z`;
+the Cargo version stays `X.Y.Z`, since dtk-template reads it as plain numbers.
+
+The rest of this README is decomp-toolkit's:
 
 Yet another GameCube/Wii decompilation toolkit.
 
@@ -18,6 +26,7 @@ project structure and build system that uses decomp-toolkit under the hood.
 - [Analyzer features](#analyzer-features)
 - [Other approaches](docs/other_approaches.md)
 - [Terminology](docs/terminology.md)
+- [PS2 (MIPS) support](#ps2-mips-support)
 - [Commands](#commands)
   - [ar create](#ar-create)
   - [ar extract](#ar-extract)
@@ -37,6 +46,8 @@ project structure and build system that uses decomp-toolkit under the hood.
   - [elf fixup](#elf-fixup)
   - [elf2dol](#elf2dol)
   - [map](#map)
+  - [mwo3 info](#mwo3-info)
+  - [mwo3 elf2mwo3](#mwo3-elf2mwo3)
   - [rel info](#rel-info)
   - [rel merge](#rel-merge)
   - [rso info](#rso-info)
@@ -129,6 +140,25 @@ If desired, optionally writes GNU assembler-compatible files alongside the objec
 
 **Linker script generation**  
 Generates `ldscript.lcf` for `mwldeppc.exe`.
+
+## PS2 (MIPS) support
+
+dtk-multi adds support for PS2 executables built with Metrowerks CodeWarrior (`mwccps2`), currently MWo3
+overlays:
+
+- `dol split` loads an MWo3 overlay when the config's `object` points at one. Set `mwo3_rodata_start` in
+  the config to the address where `.rodata` begins (the header doesn't record it).
+- Analysis uses [spimdisasm](https://github.com/Decompollaborate/spimdisasm) instead of the PowerPC passes,
+  seeded with `symbols.txt`. MWCC tail calls through function pointer tables look like jump tables, so the
+  analysis needs known function symbols to find every function.
+- Split objects are little-endian MIPS ELF with REL relocations (`R_MIPS_HI16`, `R_MIPS_LO16`, `R_MIPS_26`,
+  `R_MIPS_32`) and `mwccps2`'s `e_flags`. Each `R_MIPS_HI16` comes right before its `R_MIPS_LO16`, as
+  `mwldps2` pairs a `HI16` with the next `LO16`.
+- Asm output is GNU as syntax and reassembles to the same bytes and relocations with
+  `mipsel-linux-gnu-as -march=r5900 -mabi=eabi -G0 -no-pad-sections`.
+- Link with `mwldps2`, the original linker, in the link order dtk writes to `config.json`: one order for
+  every section, so the splits must agree on it (dtk reports a cyclic dependency otherwise). Then
+  [`mwo3 elf2mwo3`](#mwo3-elf2mwo3) writes the overlay header back.
 
 ## Commands
 
@@ -359,6 +389,24 @@ $ dtk map symbol Game.MAP 'Function__5ClassFv'
 # CodeWarrior link maps can get very deeply nested,
 # so this is useful for emitting direct references
 # in a readable format.
+```
+
+### mwo3 info
+
+Prints the header and sections of a Metrowerks PS2 overlay (MWo3). The header doesn't record where
+`.rodata` starts, so `--rodata` gives that address (hex); without it, all initialized data is `.data`.
+
+```shell
+$ dtk mwo3 info input.bin --rodata 0x75FB70
+```
+
+### mwo3 elf2mwo3
+
+Creates an MWo3 overlay from a linked ELF. `.text` must start 0x40 bytes after the load address, since the
+header is loaded with the image.
+
+```shell
+$ dtk mwo3 elf2mwo3 linked.elf output.bin --name OUTPUT.BIN
 ```
 
 ### rel info

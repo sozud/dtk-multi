@@ -2,6 +2,7 @@ use std::{borrow::Cow, ops::Deref};
 
 pub mod alf;
 pub mod asm;
+pub mod asm_mips;
 pub mod bin2c;
 pub mod comment;
 pub mod config;
@@ -14,6 +15,7 @@ pub mod extab;
 pub mod file;
 pub mod lcf;
 pub mod map;
+pub mod mwo3;
 pub mod ncompress;
 pub mod nested;
 pub mod nlzss;

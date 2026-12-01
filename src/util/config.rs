@@ -17,8 +17,8 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::{
     analysis::cfa::SectionAddress,
     obj::{
-        ObjDataKind, ObjInfo, ObjKind, ObjSectionKind, ObjSplit, ObjSymbol, ObjSymbolFlagSet,
-        ObjSymbolFlags, ObjSymbolKind, ObjUnit, SectionIndex,
+        ObjArchitecture, ObjDataKind, ObjInfo, ObjKind, ObjSectionKind, ObjSplit, ObjSymbol,
+        ObjSymbolFlagSet, ObjSymbolFlags, ObjSymbolKind, ObjUnit, SectionIndex,
     },
     util::{
         file::{FileReadInfo, buf_writer},
@@ -282,6 +282,14 @@ where W: Write + ?Sized {
         }
         write_symbol(w, obj, symbol)?;
     }
+    if obj.kind == ObjKind::Executable && obj.architecture == ObjArchitecture::Mips {
+        for (_, symbol) in obj.symbols.iter_abs() {
+            if symbol.section.is_some() || is_skip_symbol(symbol) {
+                continue;
+            }
+            write_symbol(w, obj, symbol)?;
+        }
+    }
     Ok(())
 }
 
@@ -291,6 +299,8 @@ where W: Write + ?Sized {
     let section = symbol.section.and_then(|idx| obj.sections.get(idx));
     if let Some(section) = section {
         write!(w, "{}:", section.name)?;
+    } else if symbol.section.is_none() && obj.architecture == ObjArchitecture::Mips {
+        write!(w, "ABS:")?;
     }
     let display_addr = if obj.kind == ObjKind::Relocatable
         && let Some(section) = section

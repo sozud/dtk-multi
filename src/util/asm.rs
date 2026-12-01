@@ -281,6 +281,9 @@ where
     if let Some(reloc) = reloc {
         // Zero out relocations
         ins.code = match reloc.kind {
+            ObjRelocKind::MipsHi16 | ObjRelocKind::MipsLo16 | ObjRelocKind::Mips26 => {
+                bail!("MIPS relocation {:?} in PowerPC code", reloc.kind)
+            }
             ObjRelocKind::Absolute => 0,
             ObjRelocKind::PpcEmbSda21 => ins.code & !0x1FFFFF,
             ObjRelocKind::PpcRel24 => ins.code & !0x3FFFFFC,
@@ -359,6 +362,9 @@ where W: Write + ?Sized {
         }
         ObjRelocKind::PpcEmbSda21 => {
             write!(w, "@sda21")?;
+        }
+        ObjRelocKind::MipsHi16 | ObjRelocKind::MipsLo16 | ObjRelocKind::Mips26 => {
+            bail!("MIPS relocation {:?} in the PowerPC asm writer", reloc.kind)
         }
     }
     Ok(())

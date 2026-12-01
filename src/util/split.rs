@@ -12,9 +12,9 @@ use tracing_attributes::instrument;
 use crate::{
     analysis::{cfa::SectionAddress, read_address, read_u32, relocation_target_for},
     obj::{
-        ObjArchitecture, ObjInfo, ObjKind, ObjReloc, ObjRelocKind, ObjRelocations, ObjSection,
-        ObjSectionKind, ObjSplit, ObjSymbol, ObjSymbolFlagSet, ObjSymbolFlags, ObjSymbolKind,
-        ObjSymbolScope, ObjUnit, SectionIndex, SymbolIndex,
+        ObjInfo, ObjKind, ObjReloc, ObjRelocKind, ObjRelocations, ObjSection, ObjSectionKind,
+        ObjSplit, ObjSymbol, ObjSymbolFlagSet, ObjSymbolFlags, ObjSymbolKind, ObjSymbolScope,
+        ObjUnit, SectionIndex, SymbolIndex,
     },
     util::{align_up, comment::MWComment, toposort::toposort},
 };
@@ -1313,13 +1313,8 @@ pub fn split_obj(
     for unit in &obj.link_order {
         name_to_obj.insert(unit.name.clone(), objects.len());
         object_symbols.push(vec![None; obj.symbols.count() as usize]);
-        let mut split_obj = ObjInfo::new(
-            ObjKind::Relocatable,
-            ObjArchitecture::PowerPc,
-            unit.name.clone(),
-            vec![],
-            vec![],
-        );
+        let mut split_obj =
+            ObjInfo::new(ObjKind::Relocatable, obj.architecture, unit.name.clone(), vec![], vec![]);
         if let Some(comment_version) = unit.comment_version {
             if comment_version > 0 {
                 split_obj.mw_comment = Some(MWComment::new(comment_version)?);
