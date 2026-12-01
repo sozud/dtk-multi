@@ -23,6 +23,8 @@ pub enum ObjRelocKind {
     MipsHi16,
     MipsLo16,
     Mips26,
+    MipsGpRel16,
+    MipsLiteral,
 }
 
 impl ObjRelocKind {
@@ -37,7 +39,10 @@ impl ObjRelocKind {
             ObjRelocKind::PpcRel24 => 0x3FFFFFC,
             ObjRelocKind::PpcRel14 => 0xFFFC,
             ObjRelocKind::PpcEmbSda21 => 0x1FFFFF,
-            ObjRelocKind::MipsHi16 | ObjRelocKind::MipsLo16 => 0xFFFF,
+            ObjRelocKind::MipsHi16
+            | ObjRelocKind::MipsLo16
+            | ObjRelocKind::MipsGpRel16
+            | ObjRelocKind::MipsLiteral => 0xFFFF,
             ObjRelocKind::Mips26 => 0x3FFFFFF,
         }
     }
@@ -57,6 +62,8 @@ impl Serialize for ObjRelocKind {
             ObjRelocKind::MipsHi16 => "mips_hi16",
             ObjRelocKind::MipsLo16 => "mips_lo16",
             ObjRelocKind::Mips26 => "mips26",
+            ObjRelocKind::MipsGpRel16 => "mips_gprel16",
+            ObjRelocKind::MipsLiteral => "mips_literal",
         })
     }
 }
@@ -75,6 +82,8 @@ impl<'de> Deserialize<'de> for ObjRelocKind {
             "MipsHi16" | "mips_hi16" => Ok(ObjRelocKind::MipsHi16),
             "MipsLo16" | "mips_lo16" => Ok(ObjRelocKind::MipsLo16),
             "Mips26" | "mips26" => Ok(ObjRelocKind::Mips26),
+            "MipsGpRel16" | "mips_gprel16" => Ok(ObjRelocKind::MipsGpRel16),
+            "MipsLiteral" | "mips_literal" => Ok(ObjRelocKind::MipsLiteral),
             s => Err(serde::de::Error::unknown_variant(s, &[
                 "abs",
                 "hi",
@@ -86,6 +95,8 @@ impl<'de> Deserialize<'de> for ObjRelocKind {
                 "mips_hi16",
                 "mips_lo16",
                 "mips26",
+                "mips_gprel16",
+                "mips_literal",
             ])),
         }
     }
@@ -110,6 +121,8 @@ impl ObjReloc {
             ObjRelocKind::MipsHi16 => elf::R_MIPS_HI16,
             ObjRelocKind::MipsLo16 => elf::R_MIPS_LO16,
             ObjRelocKind::Mips26 => elf::R_MIPS_26,
+            ObjRelocKind::MipsGpRel16 => elf::R_MIPS_GPREL16,
+            ObjRelocKind::MipsLiteral => elf::R_MIPS_LITERAL,
             ObjRelocKind::Absolute => {
                 if r_offset & 3 == 0 {
                     elf::R_PPC_ADDR32
@@ -192,6 +205,8 @@ impl ObjRelocations {
         };
         Ok(())
     }
+
+    pub fn remove(&mut self, address: u32) -> Option<ObjReloc> { self.relocations.remove(&address) }
 
     pub fn replace(&mut self, address: u32, reloc: ObjReloc) {
         self.relocations.insert(address, reloc);

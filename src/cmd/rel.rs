@@ -667,7 +667,11 @@ fn link_relocations(obj: &mut ObjInfo) -> Result<()> {
                 array_ref_mut!(section.data, (source_address as u64 - section.address) as usize, 4);
             let mut ins = u32::from_be_bytes(*ins_ref);
             match reloc.kind {
-                ObjRelocKind::MipsHi16 | ObjRelocKind::MipsLo16 | ObjRelocKind::Mips26 => {
+                ObjRelocKind::MipsHi16
+            | ObjRelocKind::MipsLo16
+            | ObjRelocKind::Mips26
+            | ObjRelocKind::MipsGpRel16
+            | ObjRelocKind::MipsLiteral => {
                     bail!("MIPS relocation {:?} in a REL module", reloc.kind)
                 }
                 ObjRelocKind::Absolute => {

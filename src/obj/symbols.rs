@@ -55,6 +55,8 @@ flags! {
         PooledAnchor,
         /// Weak overload (.comment vis flag 0xE)
         Overload,
+        /// SHN_MIPS_SCOMMON
+        SmallCommon,
     }
 }
 
@@ -661,7 +663,9 @@ pub fn best_match_for_reloc(
                     | ObjRelocKind::PpcRel24
                     | ObjRelocKind::PpcRel14
                     | ObjRelocKind::PpcEmbSda21
-                    | ObjRelocKind::Mips26 => 2,
+                    | ObjRelocKind::Mips26
+                    | ObjRelocKind::MipsGpRel16
+                    | ObjRelocKind::MipsLiteral => 2,
                 }
             }
             // Label

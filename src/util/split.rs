@@ -12,11 +12,14 @@ use tracing_attributes::instrument;
 use crate::{
     analysis::{cfa::SectionAddress, read_address, read_u32, relocation_target_for},
     obj::{
-        ObjInfo, ObjKind, ObjReloc, ObjRelocKind, ObjRelocations, ObjSection, ObjSectionKind,
+        ObjArchitecture, ObjInfo, ObjKind, ObjReloc, ObjRelocKind, ObjRelocations, ObjSection,
+        ObjSectionKind,
         ObjSplit, ObjSymbol, ObjSymbolFlagSet, ObjSymbolFlags, ObjSymbolKind, ObjSymbolScope,
         ObjUnit, SectionIndex, SymbolIndex,
     },
-    util::{align_up, comment::MWComment, toposort::toposort},
+    util::{
+        align_up, comment::MWComment, config::is_generated_data_name, toposort::toposort,
+    },
 };
 
 /// Create splits for function pointers in the given section.
@@ -681,7 +684,18 @@ fn create_gap_splits(obj: &mut ObjInfo) -> Result<()> {
             );
 
             let aligned_addr = current_address.align_up(split_align);
-            if split_start > aligned_addr {
+            // data or symbols: not padding
+            let gap_has_data = split_start > current_address
+                && (obj
+                    .symbols
+                    .for_section_range(section_index, current_address.address..split_start.address)
+                    .any(|(_, s)| s.kind != ObjSymbolKind::Section && !s.flags.is_stripped())
+                    || (section.kind != ObjSectionKind::Bss
+                        && section
+                            .data_range(current_address.address, split_start.address)?
+                            .iter()
+                            .any(|&b| b != 0)));
+            if split_start > aligned_addr || gap_has_data {
                 log::debug!(
                     "Creating auto split: {} > {} (orig: {}, align {})",
                     split_start,
@@ -785,8 +799,124 @@ fn create_gap_splits(obj: &mut ObjInfo) -> Result<()> {
     Ok(())
 }
 
+/// As ee-gcc's gas does; data only (objdiff)
+fn section_relative_local_data_refs(objects: &mut [ObjInfo]) -> Result<()> {
+    for out_obj in objects.iter_mut() {
+        let mut changes = vec![];
+        for (section_index, section) in out_obj.sections.iter() {
+            if section.kind == ObjSectionKind::Code {
+                continue;
+            }
+            for (address, reloc) in section.relocations.iter() {
+                let target = &out_obj.symbols[reloc.target_symbol];
+                if reloc.kind == ObjRelocKind::Absolute
+                    && !target.flags.is_weak()
+                    && target.kind != ObjSymbolKind::Section
+                    && let Some(target_section) = target.section
+                {
+                    changes.push((section_index, address, target_section, target.address as i64));
+                }
+            }
+        }
+        let mut section_symbols = HashMap::new();
+        for (section_index, address, target_section, offset) in changes {
+            let section_symbol = match section_symbols.get(&target_section) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = out_obj.symbols.add_direct(ObjSymbol {
+                        name: out_obj.sections[target_section].name.clone(),
+                        section: Some(target_section),
+                        kind: ObjSymbolKind::Section,
+                        flags: ObjSymbolFlagSet(ObjSymbolFlags::Local.into()),
+                        ..Default::default()
+                    })?;
+                    section_symbols.insert(target_section, idx);
+                    idx
+                }
+            };
+            if let Some(reloc) = out_obj.sections[section_index].relocations.at_mut(address) {
+                reloc.target_symbol = section_symbol;
+                reloc.addend += offset;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// GCC pools are unnamed; outside refs are false
+fn unname_gcc_literal_pools(objects: &mut [ObjInfo]) -> Result<()> {
+    let is_pool_label = |obj: &ObjInfo, symbol: &ObjSymbol| {
+        is_generated_data_name(&symbol.name)
+            && symbol.section.is_some_and(|i| {
+                matches!(obj.sections[i].name.as_str(), ".rodata" | ".lit4" | ".lit8" | ".sdata")
+            })
+    };
+    let named_unit_pools: HashSet<String> = objects
+        .iter()
+        .filter(|o| !o.name.starts_with("auto_"))
+        .flat_map(|o| o.symbols.iter().filter(|(_, s)| is_pool_label(o, s)).map(|(_, s)| s.name.clone()))
+        .collect();
+    for out_obj in objects.iter_mut() {
+        let mut false_refs = vec![];
+        for (section_index, section) in out_obj.sections.iter() {
+            for (address, reloc) in section.relocations.iter() {
+                let target = &out_obj.symbols[reloc.target_symbol];
+                if target.section.is_none() && named_unit_pools.contains(&target.name) {
+                    false_refs.push((section_index, address));
+                }
+            }
+        }
+        for (section_index, address) in false_refs {
+            log::debug!("Dropping a reference into another file's literals at {address:#X}");
+            out_obj.sections[section_index].relocations.remove(address);
+        }
+    }
+    let referenced: HashSet<String> = objects
+        .iter()
+        .flat_map(|o| {
+            o.sections.iter().flat_map(move |(_, s)| {
+                s.relocations.iter().map(move |(_, r)| &o.symbols[r.target_symbol])
+            })
+        })
+        .filter(|s| s.section.is_none())
+        .map(|s| s.name.clone())
+        .collect();
+    for out_obj in objects.iter_mut() {
+        let mut offsets = HashMap::new();
+        for (symbol_idx, symbol) in out_obj.symbols.iter() {
+            let Some(section_index) = symbol.section else { continue };
+            if is_pool_label(out_obj, symbol) && !referenced.contains(&symbol.name) {
+                offsets.insert(symbol_idx, (section_index, symbol.address as i64));
+            }
+        }
+        for (_, section) in out_obj.sections.iter_mut() {
+            for (_, reloc) in section.relocations.iter_mut() {
+                if let Some(&(_, offset)) = offsets.get(&reloc.target_symbol) {
+                    reloc.addend += offset;
+                }
+            }
+        }
+        for (symbol_idx, (section_index, offset)) in offsets {
+            // unused for Section symbols
+            out_obj.symbols.replace(symbol_idx, ObjSymbol {
+                name: out_obj.sections[section_index].name.clone(),
+                address: offset as u64,
+                section: Some(section_index),
+                kind: ObjSymbolKind::Section,
+                flags: ObjSymbolFlagSet(ObjSymbolFlags::Local.into()),
+                ..Default::default()
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Ensures that all .bss splits following a common split are also marked as common.
 fn update_common_splits(obj: &mut ObjInfo, common_start: Option<u32>) -> Result<()> {
+    // GCC commons are per file
+    if obj.mips_gcc && common_start.is_none() {
+        return Ok(());
+    }
     let Some(common_bss_start) = (match common_start {
         Some(addr) => Some(SectionAddress::new(
             obj.sections.by_name(".bss")?.ok_or_else(|| anyhow!("Failed to find .bss section"))?.0,
@@ -1475,7 +1605,13 @@ pub fn split_obj(
                     section: if split.common { None } else { Some(out_section_idx) },
                     size: symbol.size,
                     size_known: symbol.size_known,
-                    flags: if split.common {
+                    flags: if split.common && section.name == ".sbss" {
+                        ObjSymbolFlagSet(
+                            symbol.flags.keep_flags()
+                                | ObjSymbolFlags::Common
+                                | ObjSymbolFlags::SmallCommon,
+                        )
+                    } else if split.common {
                         ObjSymbolFlagSet(symbol.flags.keep_flags() | ObjSymbolFlags::Common)
                     } else {
                         symbol.flags
@@ -1491,7 +1627,10 @@ pub fn split_obj(
 
             // For mwldeppc 2.7 and above, a .comment section is required to link without error
             // when common symbols are present. Automatically add one if needed.
-            if split.common && split_obj.mw_comment.is_none() {
+            if split.common
+                && split_obj.mw_comment.is_none()
+                && obj.architecture != ObjArchitecture::Mips
+            {
                 split_obj.mw_comment = Some(MWComment::new(8)?);
             }
 
@@ -1525,6 +1664,10 @@ pub fn split_obj(
 
     // Update relocations
     let mut symbols_to_globalize = vec![];
+    let mut name_counts = HashMap::<&str, u32>::new();
+    for (_, symbol) in obj.symbols.iter() {
+        *name_counts.entry(symbol.name.as_str()).or_default() += 1;
+    }
     for (obj_idx, out_obj) in objects.iter_mut().enumerate() {
         let symbol_idxs = &mut object_symbols[obj_idx];
         for (_section_index, section) in out_obj.sections.iter_mut() {
@@ -1554,7 +1697,11 @@ pub fn split_obj(
                             } else {
                                 bail!("Local symbol {} has no section", target_sym.name);
                             };
-                            let new_name = if target_sym.name.ends_with(&address_str) {
+                            let new_name = if target_sym.name.ends_with(&address_str)
+                                // C uses the plain name
+                                || (obj.sda_base.is_some()
+                                    && name_counts.get(target_sym.name.as_str()) == Some(&1))
+                            {
                                 target_sym.name.clone()
                             } else {
                                 format!("{}_{}", target_sym.name, address_str)
@@ -1618,6 +1765,11 @@ pub fn split_obj(
                 }
             }
         }
+    }
+
+    if obj.mips_gcc {
+        unname_gcc_literal_pools(&mut objects)?;
+        section_relative_local_data_refs(&mut objects)?;
     }
 
     // Extern linker generated symbols
@@ -1714,6 +1866,14 @@ pub fn is_linker_generated_label(name: &str) -> bool {
             | "_SDA2_BASE_"
             | "_ABS_SDA_BASE_"
             | "_ABS_SDA2_BASE_"
+            // GNU ld / MIPS
+            | "_ftext"
+            | "_etext"
+            | "_fdata"
+            | "_edata"
+            | "_fbss"
+            | "_end"
+            | "_gp"
     )
 }
 
