@@ -4,11 +4,11 @@ use address_space::{AddressRange, GpValue, Rom, RomVramRange, Size, UserSize, Vr
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use rabbitizer::{Instruction, InstructionFlags, IsaExtension};
 use spimdisasm::{
+    analysis::StringGuesserFlags,
     config::{Compiler, Endian, GlobalConfigBuilder, GpConfig},
     context::{ContextBuilder, GlobalSegmentBuilder, builder::AbsoluteSegmentBuilder},
     metadata::SymbolType,
     relocation::{RelocReferencedSym, RelocationInfo, RelocationType, UserRelocs},
-    analysis::StringGuesserFlags,
     sections::before_proc::{
         DataSection, DataSectionSettings, ExecutableSection, ExecutableSectionSettings,
         NobitsSection, NobitsSectionSettings,
@@ -261,12 +261,26 @@ fn run_spimdisasm(obj: &ObjInfo, encoding: Option<&str>) -> Result<SpimResult> {
         created.push(match s.kind {
             ObjSectionKind::Code => Created::Text(
                 context
-                    .create_section_text(&text_settings, name, s.data.clone(), rom, vram, parent.clone())
+                    .create_section_text(
+                        &text_settings,
+                        name,
+                        s.data.clone(),
+                        rom,
+                        vram,
+                        parent.clone(),
+                    )
                     .map_err(|e| anyhow!("text {}: {:?}", s.name, e))?,
             ),
             ObjSectionKind::Data => Created::Data(
                 context
-                    .create_section_data(&data_settings, name, s.data.clone(), rom, vram, parent.clone())
+                    .create_section_data(
+                        &data_settings,
+                        name,
+                        s.data.clone(),
+                        rom,
+                        vram,
+                        parent.clone(),
+                    )
                     .map_err(|e| anyhow!("data {}: {:?}", s.name, e))?,
             ),
             ObjSectionKind::ReadOnlyData => Created::Data(

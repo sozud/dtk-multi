@@ -368,10 +368,10 @@ where W: Write + ?Sized {
             write!(w, "@sda21")?;
         }
         ObjRelocKind::MipsHi16
-            | ObjRelocKind::MipsLo16
-            | ObjRelocKind::Mips26
-            | ObjRelocKind::MipsGpRel16
-            | ObjRelocKind::MipsLiteral => {
+        | ObjRelocKind::MipsLo16
+        | ObjRelocKind::Mips26
+        | ObjRelocKind::MipsGpRel16
+        | ObjRelocKind::MipsLiteral => {
             bail!("MIPS relocation {:?} in the PowerPC asm writer", reloc.kind)
         }
     }

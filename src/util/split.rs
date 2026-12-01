@@ -13,13 +13,10 @@ use crate::{
     analysis::{cfa::SectionAddress, read_address, read_u32, relocation_target_for},
     obj::{
         ObjArchitecture, ObjInfo, ObjKind, ObjReloc, ObjRelocKind, ObjRelocations, ObjSection,
-        ObjSectionKind,
-        ObjSplit, ObjSymbol, ObjSymbolFlagSet, ObjSymbolFlags, ObjSymbolKind, ObjSymbolScope,
-        ObjUnit, SectionIndex, SymbolIndex,
+        ObjSectionKind, ObjSplit, ObjSymbol, ObjSymbolFlagSet, ObjSymbolFlags, ObjSymbolKind,
+        ObjSymbolScope, ObjUnit, SectionIndex, SymbolIndex,
     },
-    util::{
-        align_up, comment::MWComment, config::is_generated_data_name, toposort::toposort,
-    },
+    util::{align_up, comment::MWComment, config::is_generated_data_name, toposort::toposort},
 };
 
 /// Create splits for function pointers in the given section.
@@ -854,7 +851,9 @@ fn unname_gcc_literal_pools(objects: &mut [ObjInfo]) -> Result<()> {
     let named_unit_pools: HashSet<String> = objects
         .iter()
         .filter(|o| !o.name.starts_with("auto_"))
-        .flat_map(|o| o.symbols.iter().filter(|(_, s)| is_pool_label(o, s)).map(|(_, s)| s.name.clone()))
+        .flat_map(|o| {
+            o.symbols.iter().filter(|(_, s)| is_pool_label(o, s)).map(|(_, s)| s.name.clone())
+        })
         .collect();
     for out_obj in objects.iter_mut() {
         let mut false_refs = vec![];

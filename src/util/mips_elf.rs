@@ -1,18 +1,18 @@
 //! PS2 EE ELF executables
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use serde::{Deserialize, Serialize};
 use object::{
     Architecture, Endianness, Object, ObjectSection, ObjectSegment, ObjectSymbol, SectionFlags,
-    SectionKind,
-    SymbolFlags,
-    SymbolKind, SymbolScope, SymbolSection, elf,
+    SectionKind, SymbolFlags, SymbolKind, SymbolScope, SymbolSection, elf,
 };
+use serde::{Deserialize, Serialize};
 
-use crate::util::split::is_linker_generated_label;
-use crate::obj::{
-    ObjArchitecture, ObjInfo, ObjKind, ObjSection, ObjSectionKind, ObjSymbol, ObjSymbolFlagSet,
-    ObjSymbolFlags, ObjSymbolKind, SectionIndex,
+use crate::{
+    obj::{
+        ObjArchitecture, ObjInfo, ObjKind, ObjSection, ObjSectionKind, ObjSymbol, ObjSymbolFlagSet,
+        ObjSymbolFlags, ObjSymbolKind, SectionIndex,
+    },
+    util::split::is_linker_generated_label,
 };
 
 pub const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
@@ -96,10 +96,15 @@ fn sections_from_segments(
                     let file_end = seg.address() + seg.file_range().1;
                     seg.address() <= s.start as u64 && s.end as u64 <= file_end
                 })
-                .ok_or_else(|| anyhow!("mips_sections: {} isn't in a segment's file data", s.name))?;
+                .ok_or_else(|| {
+                    anyhow!("mips_sections: {} isn't in a segment's file data", s.name)
+                })?;
             let skip = (s.start as u64 - segment.address()) as usize;
             let bytes = segment.data()?;
-            (bytes[skip..skip + (s.end - s.start) as usize].to_vec(), segment.file_range().0 + skip as u64)
+            (
+                bytes[skip..skip + (s.end - s.start) as usize].to_vec(),
+                segment.file_range().0 + skip as u64,
+            )
         };
         sections.push(ObjSection {
             name: s.name.clone(),
@@ -169,8 +174,13 @@ pub fn process_mips_elf(buf: &[u8], name: &str, options: MipsElfOptions) -> Resu
         });
     }
 
-    let mut obj =
-        ObjInfo::new(ObjKind::Executable, ObjArchitecture::Mips, name.to_string(), vec![], sections);
+    let mut obj = ObjInfo::new(
+        ObjKind::Executable,
+        ObjArchitecture::Mips,
+        name.to_string(),
+        vec![],
+        sections,
+    );
     obj.entry = Some(file.entry());
     obj.mips_gcc = mips_gcc;
     obj.sda_base = reginfo_gp(&file); // a `_gp` symbol, if any, overrides it below
@@ -231,9 +241,7 @@ pub fn process_mips_elf(buf: &[u8], name: &str, options: MipsElfOptions) -> Resu
         let typed = matches!(symbol.kind(), SymbolKind::Text | SymbolKind::Data);
         let flags = match symbol.scope() {
             _ if symbol.is_weak() => ObjSymbolFlags::Weak,
-            SymbolScope::Compilation if typed || name_counts[sym_name] > 1 => {
-                ObjSymbolFlags::Local
-            }
+            SymbolScope::Compilation if typed || name_counts[sym_name] > 1 => ObjSymbolFlags::Local,
             _ => ObjSymbolFlags::Global,
         };
         if is_linker_generated_label(sym_name) {
