@@ -16,6 +16,7 @@ pub mod executor;
 pub mod mips;
 pub mod objects;
 pub mod pass;
+pub mod sh4;
 pub mod signatures;
 pub mod slices;
 pub mod tracker;
