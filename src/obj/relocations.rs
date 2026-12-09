@@ -25,6 +25,8 @@ pub enum ObjRelocKind {
     Mips26,
     MipsGpRel16,
     MipsLiteral,
+    /// SH BSR/BRA: 12-bit halfword displacement from the instruction + 4
+    ShInd12w,
 }
 
 impl ObjRelocKind {
@@ -44,6 +46,7 @@ impl ObjRelocKind {
             | ObjRelocKind::MipsGpRel16
             | ObjRelocKind::MipsLiteral => 0xFFFF,
             ObjRelocKind::Mips26 => 0x3FFFFFF,
+            ObjRelocKind::ShInd12w => 0xFFF,
         }
     }
 }
@@ -64,6 +67,7 @@ impl Serialize for ObjRelocKind {
             ObjRelocKind::Mips26 => "mips26",
             ObjRelocKind::MipsGpRel16 => "mips_gprel16",
             ObjRelocKind::MipsLiteral => "mips_literal",
+            ObjRelocKind::ShInd12w => "sh_ind12w",
         })
     }
 }
@@ -84,6 +88,7 @@ impl<'de> Deserialize<'de> for ObjRelocKind {
             "Mips26" | "mips26" => Ok(ObjRelocKind::Mips26),
             "MipsGpRel16" | "mips_gprel16" => Ok(ObjRelocKind::MipsGpRel16),
             "MipsLiteral" | "mips_literal" => Ok(ObjRelocKind::MipsLiteral),
+            "ShInd12w" | "sh_ind12w" => Ok(ObjRelocKind::ShInd12w),
             s => Err(serde::de::Error::unknown_variant(s, &[
                 "abs",
                 "hi",
@@ -97,6 +102,7 @@ impl<'de> Deserialize<'de> for ObjRelocKind {
                 "mips26",
                 "mips_gprel16",
                 "mips_literal",
+                "sh_ind12w",
             ])),
         }
     }
@@ -118,6 +124,8 @@ impl ObjReloc {
         let mut r_offset = addr as u64;
         let r_type = match self.kind {
             ObjRelocKind::Absolute if arch == ObjArchitecture::Mips => elf::R_MIPS_32,
+            ObjRelocKind::Absolute if arch == ObjArchitecture::Sh4 => elf::R_SH_DIR32,
+            ObjRelocKind::ShInd12w => elf::R_SH_IND12W,
             ObjRelocKind::MipsHi16 => elf::R_MIPS_HI16,
             ObjRelocKind::MipsLo16 => elf::R_MIPS_LO16,
             ObjRelocKind::Mips26 => elf::R_MIPS_26,
@@ -159,6 +167,15 @@ impl ObjReloc {
     }
 }
 
+/// Map key: PowerPC/MIPS instruction relocations use their 4-byte word (a 16-bit field may sit
+/// 2 bytes in); data words and SH relocations (2-aligned code) keep their own address.
+fn reloc_key(address: u32, reloc: &ObjReloc) -> u32 {
+    match reloc.kind {
+        ObjRelocKind::Absolute | ObjRelocKind::ShInd12w => address,
+        _ => address & !3,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ObjRelocations {
     relocations: BTreeMap<u32, ObjReloc>,
@@ -182,7 +199,7 @@ impl ObjRelocations {
     pub fn new(relocations: Vec<(u32, ObjReloc)>) -> Result<Self, ExistingRelocationError> {
         let mut map = BTreeMap::new();
         for (address, reloc) in relocations {
-            let address = address & !3;
+            let address = reloc_key(address, &reloc);
             match map.entry(address) {
                 btree_map::Entry::Vacant(e) => e.insert(reloc),
                 btree_map::Entry::Occupied(e) => {
@@ -196,7 +213,7 @@ impl ObjRelocations {
     pub fn len(&self) -> usize { self.relocations.len() }
 
     pub fn insert(&mut self, address: u32, reloc: ObjReloc) -> Result<(), ExistingRelocationError> {
-        let address = address & !3;
+        let address = reloc_key(address, &reloc);
         match self.relocations.entry(address) {
             btree_map::Entry::Vacant(e) => e.insert(reloc),
             btree_map::Entry::Occupied(e) => {

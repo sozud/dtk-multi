@@ -28,6 +28,7 @@ use crate::{
             AnalysisPass, FindRelCtorsDtors, FindRelRodataData, FindSaveRestSleds,
             FindTRKInterruptVectorTable,
         },
+        sh4::analyze_sh4,
         signatures::{apply_signatures, apply_signatures_post, update_ctors_dtors},
         tracker::Tracker,
     },
@@ -41,6 +42,7 @@ use crate::{
         IntoCow, ToCow,
         asm::write_asm,
         asm_mips::write_asm_mips,
+        asm_sh4::write_asm_sh4,
         bin2c::{HeaderKind, bin2c},
         comment::MWComment,
         config::{
@@ -63,6 +65,7 @@ use crate::{
         path::{check_path_buf, native_path},
         rel::{process_rel, process_rel_header, update_rel_section_alignment},
         rso::{DOL_SECTION_ABS, DOL_SECTION_ETI, DOL_SECTION_NAMES, RsoModule, process_rso},
+        sh_bin::process_sh_bin,
         split::{is_linker_generated_object, split_obj, update_splits},
     },
     vfs::{ArchiveKind, FileFormat, Vfs, VfsFile, detect, open_file, open_file_with_fs, open_fs},
@@ -333,6 +336,15 @@ pub struct ModuleConfig {
     /// MIPS: overrides the section headers
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mips_sections: Option<Vec<MipsSectionConfig>>,
+    /// SH-4: load the object as a raw binary at this address (Dreamcast 1ST_READ.BIN: 0x8C010000)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sh_base: Option<u32>,
+    /// SH-4: sections of the raw binary, by address; they must cover it in order
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sh_sections: Option<Vec<MipsSectionConfig>>,
+    /// SH-4: entry point, if not the base address
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sh_entry: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -958,7 +970,13 @@ fn load_dol_module(
         if let Some(hash_str) = &config.hash {
             verify_hash(data, hash_str)?;
         }
-        if data.starts_with(&MWO3_MAGIC) {
+        if let Some(base) = config.sh_base {
+            let sections = config
+                .sh_sections
+                .as_deref()
+                .ok_or_else(|| anyhow!("sh_base needs sh_sections"))?;
+            process_sh_bin(data, config.name(), base, sections, config.sh_entry)?
+        } else if data.starts_with(&MWO3_MAGIC) {
             process_mwo3(data, config.name(), config.mwo3_rodata_start)?
         } else if data.starts_with(&ELF_MAGIC) {
             process_mips_elf(data, config.name(), MipsElfOptions {
@@ -1011,7 +1029,7 @@ fn load_analyze_dol(config: &ProjectConfig, object_base: &ObjectBase) -> Result<
     // Apply block relocations from config
     apply_block_relocations(&mut obj, &config.base.block_relocations)?;
 
-    if obj.architecture == ObjArchitecture::Mips {
+    if matches!(obj.architecture, ObjArchitecture::Mips | ObjArchitecture::Sh4) {
         apply_add_relocations(&mut obj, &config.base.add_relocations)?;
         return Ok(AnalyzeResult { obj, dep, symbols_cache, splits_cache });
     }
@@ -1066,6 +1084,9 @@ fn split_write_obj(
     if module.obj.architecture == ObjArchitecture::Mips {
         debug!("Performing MIPS analysis (spimdisasm)");
         analyze_mips(&mut module.obj, module.config.string_encoding.as_deref())?;
+    } else if module.obj.architecture == ObjArchitecture::Sh4 {
+        debug!("Performing SH-4 analysis");
+        analyze_sh4(&mut module.obj)?;
     } else {
         debug!("Performing relocation analysis");
         let mut tracker = Tracker::new(&module.obj);
@@ -1262,6 +1283,8 @@ fn split_write_obj(
             let mut w = buf_writer(&out_path)?;
             if split_obj.architecture == ObjArchitecture::Mips {
                 write_asm_mips(&mut w, split_obj)
+            } else if split_obj.architecture == ObjArchitecture::Sh4 {
+                write_asm_sh4(&mut w, split_obj)
             } else {
                 write_asm(&mut w, split_obj)
             }

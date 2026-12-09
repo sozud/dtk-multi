@@ -40,6 +40,8 @@ pub enum ObjKind {
 pub enum ObjArchitecture {
     PowerPc,
     Mips,
+    /// SH-4 (Dreamcast), little-endian
+    Sh4,
 }
 
 /// Translation unit information.

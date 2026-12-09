@@ -665,7 +665,8 @@ pub fn best_match_for_reloc(
                     | ObjRelocKind::PpcEmbSda21
                     | ObjRelocKind::Mips26
                     | ObjRelocKind::MipsGpRel16
-                    | ObjRelocKind::MipsLiteral => 2,
+                    | ObjRelocKind::MipsLiteral
+                    | ObjRelocKind::ShInd12w => 2,
                 }
             }
             // Label

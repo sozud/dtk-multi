@@ -1183,7 +1183,8 @@ fn add_padding_symbols(obj: &mut ObjInfo) -> Result<()> {
         drop(iter);
 
         for symbol in to_add {
-            obj.symbols.add_direct(symbol)?;
+            // add, not add_direct: merges with a zero-size label of the same name at the gap start
+            obj.symbols.add(symbol, false)?;
         }
     }
     Ok(())
@@ -1542,7 +1543,9 @@ pub fn split_obj(
                         current_address
                     );
                 }
-                while align > 4 {
+                // SH-4 code is 2-aligned and SHC packs data by type: allow down to 1
+                let min_align = if obj.architecture == ObjArchitecture::Sh4 { 1 } else { 4 };
+                while align > min_align {
                     align /= 2;
                     if current_address & (align as u32 - 1) == 0 {
                         break;
@@ -1628,7 +1631,7 @@ pub fn split_obj(
             // when common symbols are present. Automatically add one if needed.
             if split.common
                 && split_obj.mw_comment.is_none()
-                && obj.architecture != ObjArchitecture::Mips
+                && obj.architecture == ObjArchitecture::PowerPc
             {
                 split_obj.mw_comment = Some(MWComment::new(8)?);
             }

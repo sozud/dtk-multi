@@ -671,8 +671,9 @@ fn link_relocations(obj: &mut ObjInfo) -> Result<()> {
                 | ObjRelocKind::MipsLo16
                 | ObjRelocKind::Mips26
                 | ObjRelocKind::MipsGpRel16
-                | ObjRelocKind::MipsLiteral => {
-                    bail!("MIPS relocation {:?} in a REL module", reloc.kind)
+                | ObjRelocKind::MipsLiteral
+                | ObjRelocKind::ShInd12w => {
+                    bail!("MIPS/SH relocation {:?} in a REL module", reloc.kind)
                 }
                 ObjRelocKind::Absolute => {
                     ins = target_address;

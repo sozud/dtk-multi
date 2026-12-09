@@ -40,6 +40,9 @@ pub const SHT_MWCATS: u32 = SHT_LOUSER + 0x4A2A82C2;
 
 pub const MIPS_R5900_EABI64_FLAGS: u32 = 0x20924001;
 
+/// EF_SH4
+pub const SH4_FLAGS: u32 = 0x9;
+
 enum BoundaryState {
     /// Looking for a file symbol, any section symbols are queued
     LookForFile(Vec<(u64, String)>),
@@ -390,8 +393,9 @@ fn load_comment(obj_file: &File) -> Result<Option<(MWComment, Vec<CommentSym>)>>
 pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
     let mut out_data = Vec::new();
     let mips = obj.architecture == ObjArchitecture::Mips;
+    let sh = obj.architecture == ObjArchitecture::Sh4;
     let is_rela = !mips;
-    let endianness = if mips { Endianness::Little } else { Endianness::Big };
+    let endianness = if mips || sh { Endianness::Little } else { Endianness::Big };
     let mut writer = Writer::new(endianness, false, &mut out_data);
 
     struct OutSection {
@@ -699,9 +703,17 @@ pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
             ObjKind::Executable => elf::ET_EXEC,
             ObjKind::Relocatable => elf::ET_REL,
         },
-        e_machine: if mips { elf::EM_MIPS } else { elf::EM_PPC },
+        e_machine: match obj.architecture {
+            ObjArchitecture::Mips => elf::EM_MIPS,
+            ObjArchitecture::Sh4 => elf::EM_SH,
+            ObjArchitecture::PowerPc => elf::EM_PPC,
+        },
         e_entry: obj.entry.unwrap_or(0),
-        e_flags: if mips { MIPS_R5900_EABI64_FLAGS } else { elf::EF_PPC_EMB },
+        e_flags: match obj.architecture {
+            ObjArchitecture::Mips => MIPS_R5900_EABI64_FLAGS,
+            ObjArchitecture::Sh4 => SH4_FLAGS,
+            ObjArchitecture::PowerPc => elf::EF_PPC_EMB,
+        },
     })?;
 
     if obj.kind == ObjKind::Executable {
@@ -758,7 +770,12 @@ pub fn write_elf(obj: &ObjInfo, export_all: bool) -> Result<Vec<u8>> {
                 r_offset,
                 r_sym,
                 r_type,
-                r_addend: reloc.addend,
+                // SH: see write_relocatable_section_data
+                r_addend: match reloc.kind {
+                    _ if !sh => reloc.addend,
+                    ObjRelocKind::ShInd12w => reloc.addend - 4,
+                    _ => 0,
+                },
             });
         }
     }
@@ -1011,6 +1028,29 @@ fn write_relocatable_section_data(
 ) -> Result<()> {
     ensure!(section.address == 0);
     let mut current_address = 0;
+    if arch == ObjArchitecture::Sh4 {
+        // sh-elf-ld: R_SH_DIR32 is partial_inplace (addend in the data, r_addend 0); R_SH_IND12W
+        // isn't: it computes S + A - P from r_addend (A = addend - 4, for PC + 4), field zeroed
+        for (addr, reloc) in section.relocations.iter() {
+            w.write(&section.data[current_address..addr as usize]);
+            let a = reloc.addend;
+            match reloc.kind {
+                ObjRelocKind::Absolute => {
+                    w.write(&(a as u32).to_le_bytes());
+                    current_address = addr as usize + 4;
+                }
+                ObjRelocKind::ShInd12w => {
+                    let ins = u16::from_le_bytes(*array_ref!(section.data, addr as usize, 2));
+                    let ins = ins & 0xF000;
+                    w.write(&ins.to_le_bytes());
+                    current_address = addr as usize + 2;
+                }
+                kind => bail!("Unsupported relocation kind {kind:?} in an SH object"),
+            }
+        }
+        w.write(&section.data[current_address..]);
+        return Ok(());
+    }
     if arch == ObjArchitecture::Mips {
         for (addr, reloc) in section.relocations.iter() {
             w.write(&section.data[current_address..addr as usize]);
@@ -1041,8 +1081,9 @@ fn write_relocatable_section_data(
             | ObjRelocKind::MipsLo16
             | ObjRelocKind::Mips26
             | ObjRelocKind::MipsGpRel16
-            | ObjRelocKind::MipsLiteral => {
-                bail!("MIPS relocation {:?} in a PowerPC object", reloc.kind)
+            | ObjRelocKind::MipsLiteral
+            | ObjRelocKind::ShInd12w => {
+                bail!("MIPS/SH relocation {:?} in a PowerPC object", reloc.kind)
             }
             ObjRelocKind::Absolute => {
                 ins = 0;

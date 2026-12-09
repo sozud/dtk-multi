@@ -285,8 +285,9 @@ where
             | ObjRelocKind::MipsLo16
             | ObjRelocKind::Mips26
             | ObjRelocKind::MipsGpRel16
-            | ObjRelocKind::MipsLiteral => {
-                bail!("MIPS relocation {:?} in PowerPC code", reloc.kind)
+            | ObjRelocKind::MipsLiteral
+            | ObjRelocKind::ShInd12w => {
+                bail!("MIPS/SH relocation {:?} in PowerPC code", reloc.kind)
             }
             ObjRelocKind::Absolute => 0,
             ObjRelocKind::PpcEmbSda21 => ins.code & !0x1FFFFF,
@@ -371,8 +372,9 @@ where W: Write + ?Sized {
         | ObjRelocKind::MipsLo16
         | ObjRelocKind::Mips26
         | ObjRelocKind::MipsGpRel16
-        | ObjRelocKind::MipsLiteral => {
-            bail!("MIPS relocation {:?} in the PowerPC asm writer", reloc.kind)
+        | ObjRelocKind::MipsLiteral
+        | ObjRelocKind::ShInd12w => {
+            bail!("MIPS/SH relocation {:?} in the PowerPC asm writer", reloc.kind)
         }
     }
     Ok(())
